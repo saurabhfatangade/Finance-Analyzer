@@ -1,0 +1,662 @@
+// ==========================================================
+// AI FINANCE CONTROLLER — PHASE 2: FULL DATABASE SCHEMA
+// ==========================================================
+// Monetary values are stored as BigInt minor units (paise for INR,
+// i.e. amount / 100 = rupees) to avoid floating-point rounding errors.
+// Never use Float/Decimal-as-JS-number for money in this schema.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------
+// AUTH & RBAC
+// ----------------------------------------------------------
+
+enum UserRoleName {
+  ADMIN
+  FINANCE_MANAGER
+  FINANCE_ANALYST
+  OPERATIONS
+  AUDITOR
+  VIEWER
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  passwordHash String
+  name         String
+  role         UserRoleName @default(VIEWER)
+  isActive     Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  decisionActions DecisionAction[]
+  approvals       Approval[]
+  auditLogs       AuditLog[]
+  aiConversations AIConversation[]
+  reports         Report[]
+  settingsUpdated SystemSetting[]
+
+  @@index([role])
+}
+
+// Fine-grained RBAC tables, in addition to the coarse UserRoleName enum
+// above. The enum is used for fast authorization checks; these tables let
+// Settings > Roles & Permissions be configured without a schema change.
+model Role {
+  id          String           @id @default(cuid())
+  name        UserRoleName     @unique
+  description String?
+  permissions RolePermission[]
+  createdAt   DateTime         @default(now())
+}
+
+model Permission {
+  id          String @id @default(cuid())
+  key         String @unique // e.g. "payout.approve", "decision.reject"
+  description String?
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+// ----------------------------------------------------------
+// CORE FINANCIAL ENTITIES
+// ----------------------------------------------------------
+
+model Merchant {
+  id        String   @id @default(cuid())
+  name      String
+  email     String?
+  category  String?
+  riskScore Int      @default(0) // 0-100, deterministic engine, Phase 8
+  createdAt DateTime @default(now())
+
+  payments        Payment[]
+  settlements     Settlement[]
+  refunds         Refund[]
+  disputes        Dispute[]
+  financialEvents FinancialEvent[]
+
+  @@index([riskScore])
+}
+
+enum PaymentMethod {
+  CARD
+  UPI
+  NETBANKING
+  WALLET
+  EMI
+}
+
+enum PaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  razorpayPaymentId String?       @unique
+  merchantId        String
+  merchant          Merchant      @relation(fields: [merchantId], references: [id])
+  amount            BigInt        // minor units
+  currency          String        @default("INR")
+  method            PaymentMethod
+  status            PaymentStatus
+  riskScore         Int           @default(0)
+  createdAt         DateTime      @default(now())
+  settledAt         DateTime?
+
+  refunds         Refund[]
+  disputes        Dispute[]
+  settlementItems SettlementItem[]
+
+  @@index([merchantId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+enum SettlementStatus {
+  PENDING
+  COMPLETED
+  DELAYED
+  MISMATCHED
+}
+
+model Settlement {
+  id             String           @id @default(cuid())
+  merchantId     String
+  merchant       Merchant         @relation(fields: [merchantId], references: [id])
+  expectedAmount BigInt
+  actualAmount   BigInt
+  difference     BigInt           @default(0)
+  expectedDate   DateTime
+  actualDate     DateTime?
+  status         SettlementStatus
+  createdAt      DateTime         @default(now())
+
+  items     SettlementItem[]
+  anomalies Anomaly[]
+
+  @@index([merchantId])
+  @@index([status])
+  @@index([expectedDate])
+}
+
+model SettlementItem {
+  id           String     @id @default(cuid())
+  settlementId String
+  settlement   Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  paymentId    String
+  payment      Payment    @relation(fields: [paymentId], references: [id])
+  amount       BigInt
+  matched      Boolean    @default(true)
+
+  @@index([settlementId])
+  @@index([paymentId])
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+model Refund {
+  id                String       @id @default(cuid())
+  razorpayRefundId  String?      @unique
+  paymentId         String
+  payment           Payment      @relation(fields: [paymentId], references: [id])
+  merchantId        String
+  merchant          Merchant     @relation(fields: [merchantId], references: [id])
+  amount            BigInt
+  reason            String?
+  status            RefundStatus
+  createdAt         DateTime     @default(now())
+
+  @@index([merchantId])
+  @@index([createdAt])
+  @@index([status])
+}
+
+enum DisputeReason {
+  FRAUDULENT
+  DUPLICATE
+  PRODUCT_NOT_RECEIVED
+  SUBSCRIPTION_CANCELLED
+  OTHER
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  WON
+  LOST
+  CLOSED
+}
+
+model Dispute {
+  id         String        @id @default(cuid())
+  paymentId  String
+  payment    Payment       @relation(fields: [paymentId], references: [id])
+  merchantId String
+  merchant   Merchant      @relation(fields: [merchantId], references: [id])
+  amount     BigInt
+  reason     DisputeReason
+  status     DisputeStatus @default(OPEN)
+  createdAt  DateTime      @default(now())
+  resolvedAt DateTime?
+
+  @@index([merchantId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ----------------------------------------------------------
+// VENDORS / PAYABLES
+// ----------------------------------------------------------
+
+model Vendor {
+  id        String   @id @default(cuid())
+  name      String
+  email     String?
+  category  String?
+  riskScore Int      @default(0)
+  createdAt DateTime @default(now())
+
+  invoices       Invoice[]
+  vendorPayments VendorPayment[]
+
+  @@index([riskScore])
+}
+
+enum InvoiceStatus {
+  PENDING
+  APPROVED
+  PAID
+  OVERDUE
+  DISPUTED
+}
+
+model Invoice {
+  id              String        @id @default(cuid())
+  invoiceNumber   String
+  vendorId        String
+  vendor          Vendor        @relation(fields: [vendorId], references: [id])
+  amount          BigInt
+  issueDate       DateTime
+  dueDate         DateTime
+  status          InvoiceStatus @default(PENDING)
+  description     String?
+  similarityScore Int?          // 0-100 vs closest match, Phase 5
+  duplicateOfId   String?
+  duplicateOf     Invoice?      @relation("InvoiceDuplicate", fields: [duplicateOfId], references: [id])
+  duplicatesOfMe  Invoice[]     @relation("InvoiceDuplicate")
+  createdAt       DateTime      @default(now())
+
+  vendorPayments VendorPayment[]
+
+  @@index([vendorId])
+  @@index([status])
+  @@index([dueDate])
+}
+
+model VendorPayment {
+  id        String   @id @default(cuid())
+  vendorId  String
+  vendor    Vendor   @relation(fields: [vendorId], references: [id])
+  invoiceId String?
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id])
+  amount    BigInt
+  method    String?
+  paidAt    DateTime @default(now())
+
+  @@index([vendorId])
+  @@index([invoiceId])
+}
+
+// ----------------------------------------------------------
+// PAYOUTS & BANK
+// ----------------------------------------------------------
+
+enum PayoutStatus {
+  SCHEDULED
+  PROCESSING
+  COMPLETED
+  FAILED
+  ON_HOLD
+}
+
+model Payout {
+  id               String       @id @default(cuid())
+  razorpayPayoutId String?      @unique
+  recipient        String
+  amount           BigInt
+  purpose          String?
+  scheduledAt      DateTime
+  status           PayoutStatus @default(SCHEDULED)
+  requiresApproval Boolean      @default(false)
+  approvalId       String?      @unique
+  approval         Approval?    @relation(fields: [approvalId], references: [id])
+  createdAt        DateTime     @default(now())
+
+  @@index([status])
+  @@index([scheduledAt])
+}
+
+model BankTransaction {
+  id          String   @id @default(cuid())
+  amount      BigInt
+  direction   String   // CREDIT | DEBIT
+  description String?
+  occurredAt  DateTime
+  matched     Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@index([occurredAt])
+  @@index([matched])
+}
+
+// ----------------------------------------------------------
+// FINANCIAL EVENT STREAM (the backbone of the control layer)
+// ----------------------------------------------------------
+
+enum FinancialEventType {
+  PAYMENT
+  SETTLEMENT
+  REFUND
+  DISPUTE
+  PAYOUT
+  INVOICE
+  VENDOR_PAYMENT
+  BANK_TRANSACTION
+}
+
+model FinancialEvent {
+  id         String             @id @default(cuid())
+  source     String             @default("synthetic") // synthetic | razorpay | csv | manual
+  type       FinancialEventType
+  entityId   String             // id of the underlying Payment/Settlement/etc.
+  merchantId String?
+  merchant   Merchant?          @relation(fields: [merchantId], references: [id])
+  amount     BigInt
+  currency   String             @default("INR")
+  status     String
+  occurredAt DateTime
+  metadata   Json?
+  createdAt  DateTime           @default(now())
+  updatedAt  DateTime           @updatedAt
+
+  @@index([type])
+  @@index([occurredAt])
+  @@index([merchantId])
+  @@index([entityId])
+}
+
+// ----------------------------------------------------------
+// RECONCILIATION
+// ----------------------------------------------------------
+
+enum ReconciliationStatus {
+  MATCHED
+  TIMING_MISMATCH
+  AMOUNT_MISMATCH
+  MISSING_SETTLEMENT
+  DUPLICATE
+  REQUIRES_REVIEW
+}
+
+model ReconciliationException {
+  id                String               @id @default(cuid())
+  type              ReconciliationStatus
+  paymentId         String?              @unique // set for payment-based checks; enables idempotent re-sweeping
+  settlementId      String?
+  amount            BigInt
+  merchantId        String?
+  severity          Severity
+  ageInDays         Int                  @default(0)
+  recommendedAction String?
+  status            String               @default("OPEN") // OPEN | RESOLVED
+  evidence          Json?
+  createdAt         DateTime             @default(now())
+  resolvedAt        DateTime?
+
+  @@index([type])
+  @@index([severity])
+  @@index([status])
+}
+
+// ----------------------------------------------------------
+// ANOMALY & RISK ENGINE
+// ----------------------------------------------------------
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AnomalyType {
+  REFUND_SPIKE
+  SETTLEMENT_ANOMALY
+  AGED_EXCEPTION
+  LIQUIDITY_RISK
+  POSSIBLE_DUPLICATE
+  DISPUTE_RISK
+  MANUAL_APPROVAL_REQUIRED
+  LARGE_TRANSACTION_ANOMALY
+}
+
+model Anomaly {
+  id              String      @id @default(cuid())
+  type            AnomalyType
+  score           Int         @default(0) // 0-100
+  severity        Severity
+  evidence        Json?
+  financialImpact BigInt      @default(0)
+  status          String      @default("OPEN") // OPEN | ACKNOWLEDGED | RESOLVED
+  settlementId    String?
+  settlement      Settlement? @relation(fields: [settlementId], references: [id])
+  createdAt       DateTime    @default(now())
+
+  decisions Decision[]
+
+  @@index([type])
+  @@index([severity])
+  @@index([status])
+}
+
+enum RiskCategory {
+  LIQUIDITY
+  SETTLEMENT
+  REFUND
+  DISPUTE
+  PAYOUT
+  VENDOR
+  OPERATIONAL
+}
+
+model RiskAssessment {
+  id        String       @id @default(cuid())
+  category  RiskCategory
+  score     Int          // 0-100 deterministic backend score
+  trend     String       @default("STABLE") // UP | DOWN | STABLE
+  factors   Json?
+  createdAt DateTime     @default(now())
+
+  @@index([category])
+  @@index([createdAt])
+}
+
+// ----------------------------------------------------------
+// AI DECISION CENTER
+// ----------------------------------------------------------
+
+enum DecisionStatus {
+  NEW
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  EXECUTED
+  CLOSED
+}
+
+model Decision {
+  id               String         @id @default(cuid())
+  code             String         @unique // e.g. DEC-00451
+  title            String
+  problem          String
+  amount           BigInt
+  risk             Severity
+  confidence       Int            // 0-100, from Claude's structured response
+  evidence         Json
+  recommendation   String
+  assumptions      Json?
+  requiresApproval Boolean        @default(true)
+  status           DecisionStatus @default(NEW)
+  anomalyId        String?
+  anomaly          Anomaly?       @relation(fields: [anomalyId], references: [id])
+  createdAt        DateTime       @default(now())
+  closedAt         DateTime?
+
+  actions   DecisionAction[]
+  approvals Approval[]
+
+  @@index([status])
+  @@index([risk])
+  @@index([createdAt])
+}
+
+enum DecisionActionType {
+  APPROVE
+  REJECT
+  ESCALATE
+  REQUEST_INFO
+  MARK_REVIEWED
+  INVESTIGATE
+}
+
+model DecisionAction {
+  id         String             @id @default(cuid())
+  decisionId String
+  decision   Decision           @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  action     DecisionActionType
+  userId     String
+  user       User               @relation(fields: [userId], references: [id])
+  comment    String?
+  createdAt  DateTime           @default(now())
+
+  @@index([decisionId])
+  @@index([userId])
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  INFO_REQUESTED
+}
+
+model Approval {
+  id                   String         @id @default(cuid())
+  decisionId           String?
+  decision             Decision?      @relation(fields: [decisionId], references: [id])
+  requiredApproverRole UserRoleName
+  status               ApprovalStatus @default(PENDING)
+  approverId           String?
+  approver             User?          @relation(fields: [approverId], references: [id])
+  comment              String?
+  createdAt            DateTime       @default(now())
+  decidedAt            DateTime?
+
+  payout Payout?
+
+  @@index([status])
+  @@index([decisionId])
+}
+
+// ----------------------------------------------------------
+// AI CHAT (AI Controller page)
+// ----------------------------------------------------------
+
+model AIConversation {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  title     String?
+  createdAt DateTime @default(now())
+
+  messages AIMessage[]
+
+  @@index([userId])
+}
+
+model AIMessage {
+  id             String         @id @default(cuid())
+  conversationId String
+  conversation   AIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String         // "user" | "assistant"
+  content        String
+  createdAt      DateTime       @default(now())
+
+  toolCalls AIToolCall[]
+
+  @@index([conversationId])
+}
+
+model AIToolCall {
+  id        String    @id @default(cuid())
+  messageId String
+  message   AIMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  toolName  String
+  input     Json?
+  output    Json?
+  createdAt DateTime  @default(now())
+
+  @@index([messageId])
+  @@index([toolName])
+}
+
+// ----------------------------------------------------------
+// AUDIT & WEBHOOKS & REPORTS
+// ----------------------------------------------------------
+
+model AuditLog {
+  id            String        @id @default(cuid())
+  userId        String?
+  user          User?         @relation(fields: [userId], references: [id])
+  role          UserRoleName?
+  action        String
+  entity        String
+  entityId      String?
+  previousState Json?
+  newState      Json?
+  decisionId    String?
+  ip            String?
+  result        String        @default("SUCCESS") // SUCCESS | FAILURE
+  createdAt     DateTime      @default(now())
+
+  @@index([userId])
+  @@index([entity])
+  @@index([action])
+  @@index([createdAt])
+}
+
+model WebhookEvent {
+  id             String   @id @default(cuid())
+  source         String   @default("razorpay")
+  eventType      String
+  payload        Json
+  signatureValid Boolean
+  processed      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([eventType])
+  @@index([processed])
+}
+
+model Report {
+  id            String   @id @default(cuid())
+  type          String   // e.g. "DAILY_FINANCE", "SETTLEMENT", "LIQUIDITY"
+  generatedById String?
+  generatedBy   User?    @relation(fields: [generatedById], references: [id])
+  periodStart   DateTime
+  periodEnd     DateTime
+  data          Json
+  createdAt     DateTime @default(now())
+
+  @@index([type])
+  @@index([createdAt])
+}
+
+// Admin-editable configuration (Settings > Financial/Risk Thresholds,
+// Approval Rules). Previously these were fixed constants in code; this
+// table lets them be changed at runtime without a redeploy. Each service
+// that reads a threshold falls back to a hardcoded default if no row
+// exists yet, so the app never breaks on an empty settings table.
+model SystemSetting {
+  key             String    @id
+  value           Json
+  updatedById     String?
+  updatedBy       User?     @relation(fields: [updatedById], references: [id])
+  updatedAt       DateTime  @updatedAt
+}
